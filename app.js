@@ -44,6 +44,7 @@ const VIEWS = [
   { key: "bonds", label: "Bonds", types: ["bonds"] },
   { key: "buys", label: "Buys", types: ["buys"] },
   { key: "bites", label: "Bites", types: ["bites"] },
+  { key: "moments", label: "📍 Moments", types: null },
 ];
 let currentView = localStorage.getItem("habitView") || "due";
 if (!VIEWS.some((v) => v.key === currentView)) currentView = "due"; // heal a stale saved tab
@@ -103,7 +104,7 @@ const PRED_GRACE = 1.2;   // "Automatic" habit is due once days-since exceeds av
 const isTouch = window.matchMedia("(pointer: coarse)").matches;
 // Build number — keep in lockstep with CACHE in sw.js. Shown on the Notifications
 // screen so you can confirm a deploy actually landed after refreshing.
-const APP_BUILD = "48";
+const APP_BUILD = "49";
 
 // Optional per-habit accent colors. null = fall back to the habit's type color.
 const COLORS = ["#37b26b", "#e5533c", "#f0b429", "#4f8cf5", "#a06cd5", "#26c6da", "#ec6ea6", "#7f8b98"];
@@ -111,6 +112,7 @@ const COLORS = ["#37b26b", "#e5533c", "#f0b429", "#4f8cf5", "#a06cd5", "#26c6da"
 let habits = [];
 let entriesByHabit = {}; // habit_id -> [{id, at, note}, ...]
 let goalsByHabit = {};   // habit_id -> the one active (uncompleted) goal, if any
+let milestones = [];     // one-off dated "moments", newest happened_on first
 let sections = [];       // user-defined home-screen groups: [{id, name, sort_order, collapsed}, ...]
 let renderedSections = []; // real sections shown in the current tab, in order (for reorder arrows)
 
@@ -265,6 +267,9 @@ async function loadAndRender() {
     const prev = goalsByHabit[goal.habit_id];
     if (!prev || new Date(goal.created_at) > new Date(prev.created_at)) goalsByHabit[goal.habit_id] = goal;
   }
+  // Milestones may not exist yet (before phase19.sql) — treat a query error as none.
+  const { data: m, error: me } = await db.from("milestones").select("*").order("happened_on", { ascending: false });
+  milestones = me ? [] : (m || []);
   await loadPrefs();
   render();
 }
@@ -937,6 +942,10 @@ function render() {
   const grid = $("grid");
   grid.innerHTML = "";
   grid.classList.toggle("reordering", reorderMode);
+
+  // Moments: a standalone dated timeline, independent of habits.
+  if (currentView === "moments") { $("empty").classList.add("hidden"); renderMoments(grid); return; }
+
   $("empty").classList.toggle("hidden", habits.length > 0);
   if (!habits.length) return;
 
@@ -1024,6 +1033,8 @@ function render() {
 function renderControls() {
   const bar = $("controls");
   const has = habits.length > 0;
+  // Moments has its own add button and no search/sort — hide the habit controls bar.
+  if (currentView === "moments") { bar.classList.add("hidden"); return; }
   bar.classList.toggle("hidden", !has);
   if (!has) return;
   const onDue = currentView === "due";
@@ -1408,6 +1419,155 @@ function celebrateGoal(goal, h) {
   document.body.appendChild(el);
   buzz();
   setTimeout(done, 3200);
+}
+
+/* ---------- Moments: a dated timeline of one-off events ---------- */
+
+let momentPhotoBlob = null; // staged cropped photo awaiting upload (set by the picker)
+
+// A human "when" for a moment date string ("YYYY-MM-DD"), relative to today.
+function momentWhen(happenedOn) {
+  const then = new Date(happenedOn + "T00:00:00");
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const days = Math.round((today - then) / DAY);
+  if (days === 0) return "today";
+  if (days < 0) return `in ${humanizeDuration(-days)}`;
+  return `${humanizeDuration(days)} ago`;
+}
+
+// The Moments tab: an "add" button over a reverse-chronological list grouped by year.
+function renderMoments(grid) {
+  const add = document.createElement("button");
+  add.className = "wide add-moment";
+  add.textContent = "＋ Add moment";
+  add.addEventListener("click", () => openMomentEditor(null));
+  grid.appendChild(add);
+
+  if (!milestones.length) {
+    grid.appendChild(msgEl("No moments yet — tap “＋ Add moment” to note something you want to remember the date of."));
+    return;
+  }
+
+  // milestones arrive already sorted newest-first; drop a year header when it changes.
+  let curYear = null;
+  for (const m of milestones) {
+    const year = m.happened_on.slice(0, 4);
+    if (year !== curYear) {
+      curYear = year;
+      const head = document.createElement("div");
+      head.className = "moment-year";
+      head.textContent = year;
+      grid.appendChild(head);
+    }
+    grid.appendChild(buildMomentRow(m));
+  }
+}
+
+function buildMomentRow(m) {
+  const row = document.createElement("div");
+  row.className = "moment-row";
+  const date = fmtDate(new Date(m.happened_on + "T00:00:00"));
+  const icon = m.photo_path
+    ? `<img class="moment-thumb" data-photo="${m.id}" alt="" />`
+    : `<div class="moment-emoji">${escapeHtml(m.emoji || "📍")}</div>`;
+  row.innerHTML = `
+    ${icon}
+    <div class="moment-body">
+      <div class="moment-title">${escapeHtml(m.title)}</div>
+      <div class="moment-date">${date} · ${momentWhen(m.happened_on)}</div>
+      ${m.category ? `<span class="moment-cat">${escapeHtml(m.category)}</span>` : ""}
+      ${m.note ? `<p class="moment-note">${escapeHtml(m.note)}</p>` : ""}
+    </div>`;
+  row.addEventListener("click", () => openMomentEditor(m));
+  if (m.photo_path) queueMicrotask(() => loadHabitPhoto(m.id, m.photo_path));
+  return row;
+}
+
+// Add/edit popover. `existing` = the milestone row when editing, null when adding.
+// Photos reuse the buys photo pipeline (cropper → shrink → habit-photos bucket).
+function openMomentEditor(existing) {
+  momentPhotoBlob = null;
+  const m = existing || {};
+  const d = new Date();
+  const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const overlay = document.createElement("div");
+  overlay.className = "popover show";
+  overlay.innerHTML = `
+    <div class="popover-card">
+      <div class="popover-title">📍 ${existing ? "Edit moment" : "Add a moment"}</div>
+      <div class="moment-form-head">
+        <label class="moment-emoji-field">Emoji <input id="moment-emoji" value="${escapeAttr(m.emoji || "📍")}" /></label>
+        <label class="moment-title-field">What happened <input id="moment-title" maxlength="120" placeholder="e.g. Started wearing my Oura ring" value="${escapeAttr(m.title || "")}" /></label>
+      </div>
+      <label>Date <input id="moment-date" type="date" value="${m.happened_on || todayStr}" /></label>
+      <label>Category — optional <input id="moment-cat" maxlength="60" placeholder="e.g. Health" value="${escapeAttr(m.category || "")}" /></label>
+      <label>Note — optional <textarea id="moment-note" rows="2" placeholder="Any details you want to remember">${escapeHtml(m.note || "")}</textarea></label>
+      <label>Photo — optional <input id="moment-photo" type="file" accept="image/*" /></label>
+      ${m.photo_path ? `<img class="moment-photo-preview" data-photo="${m.id}" alt="current photo" />` : ""}
+      <div class="modal-actions">
+        ${existing ? `<button type="button" class="ghost" data-act="delete">Delete</button>` : ""}
+        <button type="button" class="ghost" data-act="cancel">Cancel</button>
+        <button type="button" data-act="save">Save</button>
+      </div>
+    </div>`;
+  const close = () => overlay.remove();
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
+  overlay.querySelector('[data-act="cancel"]').addEventListener("click", close);
+  wireEmojiInput(overlay.querySelector("#moment-emoji"));
+  wireBuysPhotoInput("moment", (blob) => { momentPhotoBlob = blob; });
+  if (existing && m.photo_path) loadHabitPhoto(m.id, m.photo_path);
+
+  if (existing) overlay.querySelector('[data-act="delete"]').addEventListener("click", async () => {
+    if (!confirm("Delete this moment? This can’t be undone.")) return;
+    const { error } = await db.from("milestones").delete().eq("id", m.id);
+    if (error) { alert(error.message); return; }
+    milestones = milestones.filter((x) => x.id !== m.id);
+    close();
+    render();
+  });
+
+  overlay.querySelector('[data-act="save"]').addEventListener("click", async () => {
+    const title = $("moment-title").value.trim();
+    const happened_on = $("moment-date").value;
+    if (!title) return alert("Add a short description of what happened.");
+    if (!happened_on) return alert("Pick a date.");
+    const emoji = clampEmojis($("moment-emoji").value) || "📍";
+    const category = $("moment-cat").value.trim() || null;
+    const note = $("moment-note").value.trim() || null;
+    try {
+      const { data: u } = await db.auth.getUser();
+      let saved;
+      if (existing) {
+        const patch = { title, happened_on, emoji, category, note };
+        // Photo path uses the row id, which already exists on edit — upload before update.
+        if (momentPhotoBlob) patch.photo_path = await uploadHabitPhoto(m.id, momentPhotoBlob);
+        const { data, error } = await db.from("milestones").update(patch).eq("id", m.id).select().single();
+        if (error) throw error;
+        saved = data;
+      } else {
+        const { data, error } = await db.from("milestones")
+          .insert({ user_id: u.user.id, title, happened_on, emoji, category, note }).select().single();
+        if (error) throw error;
+        saved = data;
+        // Photo upload waits until the row exists (its id is part of the storage path).
+        if (momentPhotoBlob) {
+          saved.photo_path = await uploadHabitPhoto(saved.id, momentPhotoBlob);
+          await db.from("milestones").update({ photo_path: saved.photo_path }).eq("id", saved.id);
+        }
+      }
+      // Replace-or-add locally, then re-sort newest happened_on first (string compare is
+      // safe for "YYYY-MM-DD"). Avoids a full refetch just to see the change.
+      milestones = milestones.filter((x) => x.id !== saved.id);
+      milestones.push(saved);
+      milestones.sort((a, b) => (a.happened_on < b.happened_on ? 1 : a.happened_on > b.happened_on ? -1 : 0));
+      momentPhotoBlob = null;
+      close();
+      render();
+    } catch (err) {
+      alert(err.message || "Couldn't save that moment.");
+    }
+  });
+  document.body.appendChild(overlay);
 }
 
 function buildTile(h) {
