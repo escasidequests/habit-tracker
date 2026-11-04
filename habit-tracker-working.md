@@ -41,6 +41,9 @@ keeping tabs on (last-done, counts, trends). Instant to open; data always live f
 - [x] **Phase 17 — Highlighted tab** (build 46, `phase17.sql` adds `habits.highlighted`).
 - [x] **Phase 18 — Goals** (build 47, `phase18.sql` adds a `goals` table). Log-sheet tag
       default fix in build 48.
+- [ ] **Phase 20 — NFC / iPhone Shortcuts background logging** (build 50, `phase20.sql`
+      adds `shortcut_keys` + `get_shortcut_key()` / `shortcut_log()` RPCs). Built + SQL
+      tested locally 2026-11-04; not yet run in Supabase, pushed, or tested on device.
 - [ ] Future idea: customizable "days-since" awards on a trophy page (Claude memory
       `habit-tracker-trophy-idea`). Not started. Distinct from Goals: trophy = distance from
       a *bad* habit; goal = count *toward* a tagged good habit.
@@ -49,6 +52,17 @@ keeping tabs on (last-done, counts, trends). Instant to open; data always live f
       progress hint on tiles for *completed* goals; a dedicated Goals overview screen.
 
 ## Decisions log
+- **2026-11-04 — NFC logging is background-only (Phase 20), not URL parameters.** On iOS a
+  Shortcut's "Open URL" opens Safari, not the home-screen PWA (separate storage/login), so
+  URL params would mean a Safari tab + load on every tap. Instead one "Log Habit" Shortcut
+  POSTs `{key, code}` to the `shortcut_log` RPC and shows the returned message as a banner;
+  each NFC automation just passes its code (`<habit id>` or `<habit id>|<tag>`, copied from
+  the habit screen). Auth = a per-user random key (login JWTs expire hourly); the key can
+  only insert entries for its owner, and is resettable in Settings. Julia's choices:
+  optional tags (unknown tags are refused, not created), skip a repeat of the same
+  habit+tag within 2 min, nothing else for now. Goal completion is stamped server-side;
+  the in-app celebration only fires for in-app logs. App now re-fetches data when it
+  returns to the foreground after ≥30s so background logs show up.
 - **2026-09-03 — Goals feature (Phase 18) design.** A goal = "log this habit, with a
   specific tag, N times," optionally by a target date. Decisions made with Julia during
   ideation:

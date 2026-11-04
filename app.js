@@ -104,7 +104,7 @@ const PRED_GRACE = 1.2;   // "Automatic" habit is due once days-since exceeds av
 const isTouch = window.matchMedia("(pointer: coarse)").matches;
 // Build number — keep in lockstep with CACHE in sw.js. Shown on the Notifications
 // screen so you can confirm a deploy actually landed after refreshing.
-const APP_BUILD = "49";
+const APP_BUILD = "50";
 
 // Optional per-habit accent colors. null = fall back to the habit's type color.
 const COLORS = ["#37b26b", "#e5533c", "#f0b429", "#4f8cf5", "#a06cd5", "#26c6da", "#ec6ea6", "#7f8b98"];
@@ -1824,6 +1824,18 @@ async function commitPendingDelete() {
 }
 document.addEventListener("visibilitychange", () => { if (document.hidden) commitPendingDelete(); });
 
+// Logs can now arrive from NFC shortcuts while the app sits in the background, so
+// re-fetch when it comes back after a while. Open screens aren't re-rendered (that
+// could wipe an in-progress edit); they pick up the new data on next open.
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (!hiddenAt || Date.now() - hiddenAt < 30000) return;
+  hiddenAt = 0;
+  const { data } = await db.auth.getSession();
+  if (data.session) loadAndRender();
+});
+
 /* ---------- Habit screen ---------- */
 
 let screenHabitId = null;
@@ -1933,6 +1945,18 @@ function renderHabitScreen() {
       <section class="card-section">
         <h3>Goal</h3>
         ${buildGoalCard(h)}
+      </section>
+
+      <section class="card-section">
+        <h3>📲 NFC shortcut</h3>
+        <p class="hint" style="margin:0;text-align:left">Paste this code into an NFC automation's Text action (setup is in Settings).</p>
+        <div class="row">
+          ${hasTags ? `<select id="hs-sc-tag" style="flex:1">
+            <option value="">No tag</option>
+            ${h.tags.map((t) => `<option value="${escapeAttr(t)}">${escapeHtml(t)}</option>`).join("")}
+          </select>` : ""}
+          <button data-act="sc-copy"${hasTags ? "" : ' class="wide"'}>Copy shortcut code</button>
+        </div>
       </section>
 
       <section class="card-section">
@@ -2071,6 +2095,9 @@ function renderHabitScreen() {
   if (goalSet) goalSet.addEventListener("click", () => openGoalEditor(h));
   const goalRemove = panel.querySelector('[data-act="goal-remove"]');
   if (goalRemove) goalRemove.addEventListener("click", () => removeGoal(h));
+
+  panel.querySelector('[data-act="sc-copy"]').addEventListener("click", () =>
+    copyText(shortcutCode(h.id, $("hs-sc-tag") ? $("hs-sc-tag").value : "")));
 
   panel.querySelector('[data-act="backdate"]').addEventListener("click", async () => {
     const v = $("hs-date").value;
@@ -2858,6 +2885,11 @@ function renderSettingsScreen() {
         <button class="wide secondary" data-act="csv">⬇︎ Export CSV (logs for spreadsheets)</button>
       </section>
       <section class="card-section">
+        <h3>📲 NFC &amp; Shortcuts</h3>
+        <p class="hint" style="margin:0;text-align:left">Log habits by tapping an NFC tag, without opening the app. Set up one “Log Habit” shortcut once using the values below, then give each tag its code from the habit's screen.</p>
+        <div id="sc-setup"><button class="wide secondary" data-act="sc-show">Show shortcut setup</button></div>
+      </section>
+      <section class="card-section">
         <h3>Account</h3>
         <p class="hint" style="margin:0">Signed in as <span id="acct-email">…</span></p>
         <button class="wide secondary" data-act="signout">Sign out</button>
@@ -2872,6 +2904,7 @@ function renderSettingsScreen() {
     if ($("habit-screen")) renderHabitScreen(); // keep an open habit's trend/nudge in sync
     showToast("Day start updated");
   });
+  panel.querySelector('[data-act="sc-show"]').addEventListener("click", () => renderShortcutSetup(false));
   panel.querySelector('[data-act="json"]').addEventListener("click", exportJSON);
   panel.querySelector('[data-act="csv"]').addEventListener("click", exportCSV);
   panel.querySelectorAll(".tab-up").forEach((b) => b.addEventListener("click", () => moveTab(b.dataset.key, -1)));
@@ -2881,6 +2914,61 @@ function renderSettingsScreen() {
     const el = $("acct-email");
     if (el) el.textContent = redactEmail(data?.user?.email) || "—";
   });
+}
+
+/* ---------- NFC / Shortcuts ---------- */
+// An iOS Shortcut posts {key, code} to the shortcut_log RPC (phase20.sql) and shows the
+// returned message as a banner. Values are fetched before any Copy tap so the clipboard
+// write stays inside the tap (iOS drops it after an await).
+
+async function renderShortcutSetup(reset) {
+  const box = $("sc-setup");
+  if (!box) return;
+  const { data: key, error } = await db.rpc("get_shortcut_key", { reset });
+  if (error) {
+    box.innerHTML = `<p class="msg">Couldn't load your shortcut key (has phase20.sql been run?): ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+  const values = [
+    ["URL", `${window.HABIT_CONFIG.SUPABASE_URL}/rest/v1/rpc/shortcut_log`],
+    ["Header: apikey", window.HABIT_CONFIG.SUPABASE_ANON_KEY],
+    ["Body field: key (private)", key],
+  ];
+  box.innerHTML = `
+    ${values.map(([label, v], i) => `
+      <div class="copy-row">
+        <div class="copy-label">${label}</div>
+        <div class="copy-val">${escapeHtml(i === 2 ? v.slice(0, 6) + "••••••••" : v)}</div>
+        <button class="secondary" data-copy="${i}">Copy</button>
+      </div>`).join("")}
+    <ol class="sc-steps">
+      <li>Shortcuts app → <b>＋</b> → name it <b>Log Habit</b>.</li>
+      <li>Add <b>Get Contents of URL</b>. Paste the URL. Tap the arrow: Method <b>POST</b>; Headers → add <b>apikey</b> = the apikey value; Request Body <b>JSON</b> → add Text field <b>key</b> = your key, and Text field <b>code</b> = the <b>Shortcut Input</b> variable.</li>
+      <li>Add <b>Get Dictionary Value</b> → Value for <b>message</b> in Contents of URL.</li>
+      <li>Add <b>Show Notification</b> → Dictionary Value.</li>
+      <li>For each NFC tag: Automation → <b>＋</b> → NFC → scan the tag → Run Immediately. Add a <b>Text</b> action with the habit's shortcut code, then <b>Run Shortcut</b> → Log Habit.</li>
+    </ol>
+    <p class="hint" style="margin:0;text-align:left">Keep the key private — anyone with it can log habits for you (but can't see or delete anything). If it leaks, reset it and paste the new one into Log Habit.</p>
+    <button class="wide secondary danger" data-act="sc-reset">Reset key</button>`;
+  box.querySelectorAll("[data-copy]").forEach((b) =>
+    b.addEventListener("click", () => copyText(values[+b.dataset.copy][1])));
+  box.querySelector('[data-act="sc-reset"]').addEventListener("click", () => {
+    if (confirm("Reset your shortcut key? Your Log Habit shortcut stops working until you paste in the new key.")) renderShortcutSetup(true);
+  });
+}
+
+// Code an NFC automation passes to the Log Habit shortcut: "<habit id>" or "<habit id>|<tag>".
+function shortcutCode(habitId, tag) {
+  return tag ? `${habitId}|${tag}` : habitId;
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("Copied");
+  } catch (_) {
+    prompt("Copy this:", text); // clipboard blocked — let the user copy by hand
+  }
 }
 
 // First 5 characters of the email shown, the rest masked by a fixed run of "*"
