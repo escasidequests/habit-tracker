@@ -104,7 +104,7 @@ const PRED_GRACE = 1.2;   // "Automatic" habit is due once days-since exceeds av
 const isTouch = window.matchMedia("(pointer: coarse)").matches;
 // Build number — keep in lockstep with CACHE in sw.js. Shown on the Notifications
 // screen so you can confirm a deploy actually landed after refreshing.
-const APP_BUILD = "50";
+const APP_BUILD = "51";
 
 // Optional per-habit accent colors. null = fall back to the habit's type color.
 const COLORS = ["#37b26b", "#e5533c", "#f0b429", "#4f8cf5", "#a06cd5", "#26c6da", "#ec6ea6", "#7f8b98"];
@@ -2885,6 +2885,10 @@ function renderSettingsScreen() {
         <button class="wide secondary" data-act="csv">⬇︎ Export CSV (logs for spreadsheets)</button>
       </section>
       <section class="card-section">
+        <h3>📱 iPhone Widgets</h3>
+        <div id="widget-manager"><button class="wide secondary" data-act="widgets">Manage widgets</button></div>
+      </section>
+      <section class="card-section">
         <h3>📲 NFC &amp; Shortcuts</h3>
         <p class="hint" style="margin:0;text-align:left">Log habits by tapping an NFC tag, without opening the app. Set up one “Log Habit” shortcut once using the values below, then give each tag its code from the habit's screen.</p>
         <div id="sc-setup"><button class="wide secondary" data-act="sc-show">Show shortcut setup</button></div>
@@ -2904,6 +2908,7 @@ function renderSettingsScreen() {
     if ($("habit-screen")) renderHabitScreen(); // keep an open habit's trend/nudge in sync
     showToast("Day start updated");
   });
+  panel.querySelector('[data-act="widgets"]').onclick = () => manageWidgets($("widget-manager"));
   panel.querySelector('[data-act="sc-show"]').addEventListener("click", () => renderShortcutSetup(false));
   panel.querySelector('[data-act="json"]').addEventListener("click", exportJSON);
   panel.querySelector('[data-act="csv"]').addEventListener("click", exportCSV);
@@ -3262,4 +3267,147 @@ if (!cfg || cfg.SUPABASE_URL.includes("YOUR-PROJECT")) {
   $("auth-build").textContent = "Build " + APP_BUILD;
   $("app-build").textContent = "Build " + APP_BUILD;
   refreshSession();
+}
+
+/* ---------- Scriptable widget groups ---------- */
+async function manageWidgets(box) {
+  const table = () => db.from("widget_groups");
+  const styles = { today: "Daily checklist", since: "Days since", quick: "Quick log" };
+  const eligible = habits.filter(h => ["build", "break", "track"].includes(h.type));
+  const button = (parent, label, action) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "secondary";
+    b.textContent = label;
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await action(); }
+      catch (err) { alert(err.message || "Widget request failed"); }
+      finally { b.disabled = false; }
+    };
+    parent.append(b);
+    return b;
+  };
+  async function save(row, id) {
+    const q = id ? table().update(row).eq("id", id) : table().insert(row);
+    const { error } = await q.select("id").single();
+    if (error) throw error;
+    await manageWidgets(box);
+  }
+  function edit(group = {}) {
+    box.innerHTML = `
+      <label>Name<input maxlength="48" placeholder="Morning routine"></label>
+      <label>Display<select id="wg-style"></select></label>
+      <label>Order<select id="wg-sort"></select></label>
+      <label>Break status<select id="wg-break"></select></label>
+      <label>Theme<select id="wg-theme"></select></label>
+      <label>Accent<input type="color" value="#219477"></label>
+      <label class="row"><input type="checkbox" id="wg-progress"> Build progress</label>
+      <label class="row"><input type="checkbox" id="wg-hide"> Hide completed Build habits</label>
+      <label class="row"><input type="checkbox" id="wg-time"> Last updated time</label>
+      <p class="hint">Break taps always ask before recording a slip. Auto uses the active goal tag if available. Status includes all tags.</p>
+      <div class="wg-items"></div>`;
+    const opts = group.options || {};
+    const name = box.querySelector("input");
+    name.value = group.name || "";
+    const accent = box.querySelector('[type="color"]');
+    accent.value = opts.accent || "#219477";
+    const choices = (key, values, current) => {
+      const select = $("wg-" + key);
+      for (const [value, label] of Object.entries(values)) select.add(new Option(label, value));
+      select.value = current || Object.keys(values)[0];
+    };
+    choices("style", styles, group.style);
+    choices("sort", { manual:"Manual", alpha:"Alphabetical", due:"Most overdue first" }, opts.sort);
+    choices("break", { both:"Both", today:"Today", since:"Days since" }, opts.break);
+    choices("theme", { auto:"Automatic", dark:"Dark", light:"Light" }, opts.theme);
+    $("wg-progress").checked = opts.progress !== false;
+    $("wg-time").checked = opts.time !== false;
+    $("wg-hide").checked = !!opts.hide;
+    const list = box.querySelector(".wg-items");
+    const items = (group.items || []).filter(i => eligible.some(h => h.id === i.id)).map(i => ({...i}));
+    function draw() {
+      list.replaceChildren();
+      const selected = new Set(items.map(i => i.id));
+      items.forEach((item, index) => {
+        const h = eligible.find(h => h.id === item.id);
+        const row = document.createElement("div");
+        row.className = "wg-row";
+        const title = document.createElement("span");
+        title.textContent = h.emoji + " " + h.name + " · " + h.type;
+        row.append(title);
+        const move = delta => {
+          items.splice(index, 1);
+          if (delta) items.splice(index + delta, 0, item);
+          draw();
+        };
+        button(row, "↑", () => move(-1)).disabled = !index;
+        button(row, "↓", () => move(1)).disabled = index === items.length - 1;
+        button(row, "Remove", () => move(0));
+        list.append(row);
+        if (h.tags?.length || item.tag) {
+          const tags = document.createElement("select");
+          tags.add(new Option("Tag · Auto", ""));
+          for (const tag of h.tags || []) tags.add(new Option(tag, tag));
+          if (item.tag && !h.tags?.includes(item.tag)) item.tag = "";
+          tags.value = item.tag || "";
+          tags.onchange = () => item.tag = tags.value;
+          list.append(tags);
+        }
+      });
+      const picker = document.createElement("select");
+      picker.add(new Option("＋ Add a habit…", ""));
+      for (const h of eligible) if (!selected.has(h.id))
+        picker.add(new Option(h.emoji + " " + h.name + " · " + h.type, h.id));
+      picker.onchange = () => {
+        if (picker.value) { items.push({ id: picker.value }); draw(); }
+      };
+      list.append(picker);
+    }
+    draw();
+    button(box, "Save widget", async () => {
+      if (!name.value.trim() || !items.length) return alert("Enter a name and add at least one habit.");
+      await save({ name:name.value.trim(), style:$("wg-style").value, items,
+        options:{ accent:accent.value, theme:$("wg-theme").value, sort:$("wg-sort").value,
+          break:$("wg-break").value, progress:$("wg-progress").checked,
+          hide:$("wg-hide").checked, time:$("wg-time").checked } }, group.id);
+    });
+    button(box, "Cancel", () => manageWidgets(box));
+  }
+  box.textContent = "Loading widgets…";
+  const { data, error } = await table().select("*").order("name");
+  if (error) {
+    box.textContent = "Couldn't load widgets. Check your connection and phase21.sql. ";
+    button(box, "Retry", () => manageWidgets(box));
+    return;
+  }
+  box.innerHTML = `<p class="hint">Run HabitTracker in Scriptable with the private setup copied below. Copy a parameter for each Home Screen widget. Break habits always confirm.</p>`;
+  const setup = async rotate => {
+    if (rotate && !confirm("Disconnect all widgets? You'll need to copy setup again.")) return;
+    const { data:token, error } = await db.rpc("get_widget_key", { rotate });
+    if (error) throw error;
+    if (rotate) return showToast("Disconnected. Copy setup again to reconnect.");
+    await copyText(JSON.stringify({ url:cfg.SUPABASE_URL, api:cfg.SUPABASE_ANON_KEY, token }));
+  };
+  button(box, "Copy private setup", () => setup(false));
+  button(box, "Reset key", () => setup(true));
+  button(box, "★ Copy Highlighted parameter", () => copyText("highlighted"));
+  for (const g of data) {
+    const row = document.createElement("div");
+    row.className = "wg-group";
+    const title = document.createElement("strong");
+    title.textContent = g.name + " · " + styles[g.style];
+    row.append(title);
+    button(row, "Copy parameter", () => copyText(g.id));
+    button(row, "Edit", () => edit(g));
+    button(row, "Duplicate", () => edit({...g, id:undefined, name:g.name.slice(0,40)+" copy"}));
+    button(row, "Delete", async () => {
+      if (!confirm("Delete widget “" + g.name + "”? Your habits will stay.")) return;
+      const {error} = await table().delete().eq("id",g.id);
+      if (error) throw error;
+      await manageWidgets(box);
+    });
+    box.append(row);
+  }
+  button(box, "＋ Create widget", () => edit());
 }
